@@ -33,7 +33,7 @@ func TestPhysicalClassification(t *testing.T) {
 }
 
 func TestPhysicalConstructorFailClosed(t *testing.T) {
-	for _, name := range []string{"", "lo", "missing-physical-interface"} {
+	for _, name := range []string{"lo", "missing-physical-interface"} {
 		_, err := NewPhysical(context.Background(), PhysicalOptions{Interface: name})
 		if !errors.Is(err, ErrPhysicalUnavailable) {
 			t.Fatalf("%q: %v", name, err)
@@ -201,6 +201,145 @@ func TestPhysicalDNSSequential(t *testing.T) {
 func TestPhysicalDNSFailClosed(t *testing.T) {
 	d := &PhysicalDialer{}
 	if _, err := d.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.com:443")); !errors.Is(err, ErrPhysicalUnavailable) {
+		t.Fatal(err)
+	}
+}
+
+// Synthetic route tables exercise the resolver without touching the live kernel state.
+func TestPhysicalDefaultRouteResolution(t *testing.T) {
+	empty := func(netlink.Link, int) ([]netlink.Route, error) { return nil, nil }
+	if _, _, err := defaultPhysicalRoute(empty); !errors.Is(err, ErrPhysicalUnavailable) {
+		t.Fatalf("empty table: %v", err)
+	}
+	failed := func(netlink.Link, int) ([]netlink.Route, error) { return nil, errors.New("boom") }
+	if _, _, err := defaultPhysicalRoute(failed); !errors.Is(err, ErrPhysicalUnavailable) {
+		t.Fatalf("failed lookup: %v", err)
+	}
+	virtual := func(netlink.Link, int) ([]netlink.Route, error) {
+		return []netlink.Route{
+			{LinkIndex: 1}, // loopback device
+			{LinkIndex: 2, Dst: &net.IPNet{IP: net.IPv4(10, 0, 0, 0), Mask: net.CIDRMask(8, 32)}}, // non-default
+			{LinkIndex: 3, MultiPath: []*netlink.NexthopInfo{{LinkIndex: 4}}},                     // multipath
+		}, nil
+	}
+	if _, _, err := defaultPhysicalRoute(virtual); !errors.Is(err, ErrPhysicalUnavailable) {
+		t.Fatalf("nonphysical candidates: %v", err)
+	}
+	var physical netlink.Link
+	links, err := netlink.LinkList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range links {
+		if physicalLink(link) {
+			physical = link
+			break
+		}
+	}
+	if physical == nil {
+		t.Skip("no physical link on this host")
+	}
+	index := physical.Attrs().Index
+	real := func(netlink.Link, int) ([]netlink.Route, error) {
+		return []netlink.Route{{LinkIndex: index}}, nil
+	}
+	name, resolved, err := defaultPhysicalRoute(real)
+	if err != nil || name != physical.Attrs().Name || resolved != index {
+		t.Fatalf("%q %d %v", name, resolved, err)
+	}
+}
+
+// Real plane: auto-select must pick the interface the kernel itself would use
+// for a global unicast destination, and a dial through it must succeed.
+func TestPhysicalAutoSelectDefaultInterface(t *testing.T) {
+	expected, _, err := defaultPhysicalRoute(mainTableRoutes)
+	if err != nil {
+		t.Skipf("no usable ipv4 default route on this host: %v", err)
+	}
+	d, err := NewPhysical(context.Background(), PhysicalOptions{})
+	if err != nil {
+		t.Fatalf("empty interface must construct on Linux: %v", err)
+	}
+	if !d.auto {
+		t.Fatal("dialer not in auto mode")
+	}
+	if d.name != expected {
+		t.Fatalf("auto-selected %q, kernel default is %q", d.name, expected)
+	}
+	if d.name == "lo" {
+		t.Skip("loopback is the only default interface in this environment")
+	}
+	listener, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Addr, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn.RemoteAddr()
+			conn.Close()
+		}
+	}()
+	ip, err := d.source(context.Background(), net.ParseIP("1.1.1.1"))
+	if err != nil {
+		t.Fatalf("source validation through default interface: %v", err)
+	}
+	// dialIP rejects local destinations (the kernel routes them via lo), so the
+	// real-plane dial uses the validated source plus the dialer's own bind
+	// control (SO_BINDTODEVICE) against a local listener.
+	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: ip}, ControlContext: func(c context.Context, network, address string, raw syscall.RawConn) error {
+		return d.controlContext(c, network, address, raw)
+	}}
+	conn, err := dialer.DialContext(context.Background(), "tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial through auto-selected interface: %v", err)
+	}
+	conn.Close()
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener never accepted")
+	}
+}
+
+// A default-route switch must be followed on the next dial, not error.
+func TestPhysicalAutoFollowsRouteSwitch(t *testing.T) {
+	var physical netlink.Link
+	links, err := netlink.LinkList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range links {
+		if physicalLink(link) {
+			physical = link
+			break
+		}
+	}
+	if physical == nil {
+		t.Skip("no physical link on this host")
+	}
+	d := &PhysicalDialer{auto: true, index: 2, name: "eth0", routeList: func(netlink.Link, int) ([]netlink.Route, error) {
+		return []netlink.Route{{LinkIndex: physical.Attrs().Index}}, nil
+	}, routeGet: func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error) {
+		return []netlink.Route{{LinkIndex: physical.Attrs().Index, Src: net.ParseIP("192.0.2.9")}}, nil
+	}}
+	if _, err := d.source(context.Background(), net.ParseIP("198.51.100.1")); err != nil {
+		t.Fatal(err)
+	}
+	if d.name != physical.Attrs().Name || d.index != physical.Attrs().Index {
+		t.Fatalf("did not follow switch: %q %d", d.name, d.index)
+	}
+}
+
+// Auto mode without any route stays fail-closed at dial time.
+func TestPhysicalAutoFailClosedWithoutRoute(t *testing.T) {
+	d := &PhysicalDialer{auto: true, routeList: func(netlink.Link, int) ([]netlink.Route, error) { return nil, nil },
+		routeGet: func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error) {
+			return nil, errors.New("must not be called")
+		}}
+	if _, err := d.source(context.Background(), net.ParseIP("1.1.1.1")); !errors.Is(err, ErrPhysicalUnavailable) {
 		t.Fatal(err)
 	}
 }

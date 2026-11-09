@@ -163,7 +163,11 @@ func NewPhysical(ctx context.Context, options PhysicalOptions) (*PhysicalDialer,
 		return nil, err
 	}
 	if options.Interface == "" {
-		return nil, fmt.Errorf("%w: explicit interface required; automatic selection unsupported", ErrPhysicalUnavailable)
+		// Auto-select (bind to the live default route on an empty Interface)
+		// is Linux-only for now: Windows has no netlink route lookup here and
+		// keeps failing closed until an IP_UNICAST_IF default-route probe
+		// exists.
+		return nil, fmt.Errorf("%w: explicit interface required; automatic selection is Linux-only", ErrPhysicalUnavailable)
 	}
 	snapshot, err := findAdapter(options.Interface)
 	if ctx.Err() != nil {

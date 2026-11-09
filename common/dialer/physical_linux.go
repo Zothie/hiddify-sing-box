@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,14 +22,79 @@ import (
 // Binding and route validation cannot bypass hostile egress firewall rules.
 // Route changes after validation remain a kernel-level race.
 type PhysicalDialer struct {
-	name     string
-	index    int
-	dnsDial  func(context.Context, string, netip.AddrPort) (net.Conn, error)
-	dns      []netip.AddrPort
-	routeGet func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error)
+	mu        sync.Mutex
+	name      string
+	index     int
+	auto      bool
+	dnsDial   func(context.Context, string, netip.AddrPort) (net.Conn, error)
+	dns       []netip.AddrPort
+	routeGet  func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error)
+	routeList func(netlink.Link, int) ([]netlink.Route, error)
+}
+
+// mainTableRoutes dumps every IPv4 main-table route (no OIF filter).
+func mainTableRoutes(netlink.Link, int) ([]netlink.Route, error) {
+	return netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{}, 0)
+}
+
+// defaultPhysicalRoute resolves the current IPv4 default route and returns
+// the first physical (non-virtual, non-enslaved, up) interface carrying it.
+// Fail-closed: no usable default route is an error, never a fallback.
+func defaultPhysicalRoute(list func(netlink.Link, int) ([]netlink.Route, error)) (string, int, error) {
+	routes, err := list(nil, netlink.FAMILY_V4)
+	if err != nil {
+		return "", 0, fmt.Errorf("%w: route table lookup: %v", ErrPhysicalUnavailable, err)
+	}
+	for _, route := range routes {
+		if route.Dst != nil || len(route.MultiPath) != 0 || (route.Type != 0 && route.Type != unix.RTN_UNICAST) || route.LinkIndex <= 0 {
+			continue
+		}
+		link, linkErr := netlink.LinkByIndex(route.LinkIndex)
+		if linkErr != nil || !physicalLink(link) {
+			continue
+		}
+		return link.Attrs().Name, link.Attrs().Index, nil
+	}
+	return "", 0, fmt.Errorf("%w: no usable ipv4 default route", ErrPhysicalUnavailable)
+}
+
+// current returns the interface the next dial must bind to. Auto mode
+// re-resolves the live default route on every call, so a Wi-Fi to Ethernet
+// switch is followed on the next dial instead of erroring.
+func (d *PhysicalDialer) current(ctx context.Context) (string, int, error) {
+	if !d.auto {
+		return d.name, d.index, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	list := d.routeList
+	if list == nil {
+		list = mainTableRoutes
+	}
+	name, index, err := defaultPhysicalRoute(list)
+	if err != nil {
+		return "", 0, err
+	}
+	d.name, d.index = name, index
+	return name, index, nil
 }
 
 var _ N.Dialer = (*PhysicalDialer)(nil)
+
+// DefaultRouteInterface resolves the current IPv4 default-route interface.
+func DefaultRouteInterface() (string, int, error) {
+	return defaultPhysicalRoute(mainTableRoutes)
+}
+
+// Interface returns the interface the dialer currently binds to.
+func (d *PhysicalDialer) Interface() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.name
+}
 
 func physicalLink(link netlink.Link) bool {
 	if link == nil || link.Type() != "device" {
@@ -43,7 +109,24 @@ func NewPhysical(ctx context.Context, options PhysicalOptions) (*PhysicalDialer,
 		return nil, err
 	}
 	if options.Interface == "" {
-		return nil, fmt.Errorf("%w: explicit interface required; automatic selection unsupported", ErrPhysicalUnavailable)
+		// Subscription case: no explicit interface, bind to the live IPv4
+		// default route. Fail-closed when the machine has none.
+		name, index, err := defaultPhysicalRoute(mainTableRoutes)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, server := range options.DNSServers {
+			if !server.IsValid() || server.Port() == 0 || !server.Addr().IsGlobalUnicast() || server.Addr().Zone() != "" {
+				return nil, fmt.Errorf("%w: invalid DNS endpoint", ErrPhysicalUnavailable)
+			}
+		}
+		return &PhysicalDialer{name: name, index: index, auto: true, dns: append([]netip.AddrPort(nil), options.DNSServers...), routeGet: netlink.RouteGetWithOptions}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	link, err := netlink.LinkByName(options.Interface)
 	if ctx.Err() != nil {
@@ -64,11 +147,15 @@ func (d *PhysicalDialer) source(ctx context.Context, ip net.IP) (net.IP, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	name, index, err := d.current(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if !ip.IsGlobalUnicast() {
 		return nil, fmt.Errorf("%w: non-unicast destination", ErrPhysicalUnavailable)
 	}
 	// Netlink has no cancellation API: checks cannot interrupt an in-flight syscall.
-	routes, err := d.routeGet(ip, &netlink.RouteGetOptions{Oif: d.name})
+	routes, err := d.routeGet(ip, &netlink.RouteGetOptions{Oif: name})
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -76,14 +163,14 @@ func (d *PhysicalDialer) source(ctx context.Context, ip net.IP) (net.IP, error) 
 		return nil, fmt.Errorf("%w: ambiguous or failed route lookup: %v", ErrPhysicalUnavailable, err)
 	}
 	r := routes[0]
-	if r.LinkIndex != d.index || len(r.MultiPath) != 0 || (r.Type != 0 && r.Type != unix.RTN_UNICAST) || !r.Src.IsGlobalUnicast() || (r.Src.To4() != nil) != (ip.To4() != nil) {
+	if r.LinkIndex != index || len(r.MultiPath) != 0 || (r.Type != 0 && r.Type != unix.RTN_UNICAST) || !r.Src.IsGlobalUnicast() || (r.Src.To4() != nil) != (ip.To4() != nil) {
 		return nil, fmt.Errorf("%w: route is not physical unicast with usable source", ErrPhysicalUnavailable)
 	}
 	// Repeat the exact lookup constrained by both output interface and source.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	routes, err = d.routeGet(ip, &netlink.RouteGetOptions{Oif: d.name, SrcAddr: r.Src})
+	routes, err = d.routeGet(ip, &netlink.RouteGetOptions{Oif: name, SrcAddr: r.Src})
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -101,16 +188,22 @@ func (d *PhysicalDialer) controlContext(ctx context.Context, _ string, _ string,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	link, lookupErr := netlink.LinkByName(d.name)
+	// Auto mode re-resolves here too: a default-route switch between the
+	// route validation above and this bind is followed, not rejected.
+	name, index, err := d.current(ctx)
+	if err != nil {
+		return err
+	}
+	link, lookupErr := netlink.LinkByName(name)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if lookupErr != nil || !physicalLink(link) || link.Attrs().Index != d.index {
+	if lookupErr != nil || !physicalLink(link) || link.Attrs().Index != index {
 		return fmt.Errorf("%w: interface changed", ErrPhysicalUnavailable)
 	}
 	var bindErr error
-	err := raw.Control(func(fd uintptr) {
-		bindErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, d.name)
+	err = raw.Control(func(fd uintptr) {
+		bindErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, name)
 	})
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPhysicalUnavailable, err)
