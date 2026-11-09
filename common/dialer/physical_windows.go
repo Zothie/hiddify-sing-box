@@ -4,12 +4,15 @@ package dialer
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -32,6 +35,82 @@ const afUnspec = 0
 
 const gaaFlags = uint32(windows.GAA_FLAG_INCLUDE_ALL_INTERFACES)
 
+// MIB_IPFORWARDROW route types (iprtrmib.h). Only direct and indirect rows
+// are usable defaults; invalid rows must never bind traffic.
+const (
+	mibIpRouteTypeInvalid  = 2
+	mibIpRouteTypeDirect   = 3
+	mibIpRouteTypeIndirect = 4
+)
+
+// mibIpForwardRowSize is the fixed size of MIB_IPFORWARDROW: fourteen DWORD
+// fields (dest, mask, policy, next hop, if index, type, proto, age, next-hop
+// AS, metrics 1-5), all 4 bytes each.
+const mibIpForwardRowSize = 56
+
+// forwardRow mirrors the used fields of MIB_IPFORWARDROW from
+// GetIpForwardTable, without dragging the raw layout into callers.
+type forwardRow struct {
+	dest    uint32
+	mask    uint32
+	ifIndex uint32
+	typ     uint32
+	metric1 uint32
+}
+
+var (
+	iphlpapi              = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetIpForwardTable = iphlpapi.NewProc("GetIpForwardTable")
+)
+
+// forwardTable fetches the live IPv4 forwarding table. The row count inside
+// the buffer bounds the parse, so a count larger than the buffer is ignored.
+func forwardTable() ([]forwardRow, error) {
+	var size uint32
+	// The sizing probe is advisory; the retry loop below is the real contract.
+	_, _, _ = procGetIpForwardTable.Call(0, uintptr(unsafe.Pointer(&size)), 0)
+	if size == 0 {
+		size = 15 << 10
+	}
+	for attempt := 0; ; attempt++ {
+		if attempt >= 8 {
+			return nil, fmt.Errorf("%w: forward table did not settle", ErrPhysicalUnavailable)
+		}
+		buffer := make([]byte, size)
+		retval, _, _ := procGetIpForwardTable.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&size)), 0)
+		if retval == 0 {
+			return parseForwardTable(buffer), nil
+		}
+		errno := windows.Errno(retval)
+		if errors.Is(errno, windows.ERROR_INSUFFICIENT_BUFFER) && size != 0 {
+			continue
+		}
+		return nil, fmt.Errorf("%w: forward table: %v", ErrPhysicalUnavailable, errno)
+	}
+}
+
+func parseForwardTable(buffer []byte) []forwardRow {
+	if len(buffer) < 4 {
+		return nil
+	}
+	count := int(binary.LittleEndian.Uint32(buffer[0:4]))
+	rows := make([]forwardRow, 0, 8)
+	for index := 0; index < count && 4+(index+1)*mibIpForwardRowSize <= len(buffer); index++ {
+		offset := 4 + index*mibIpForwardRowSize
+		word := func(position int) uint32 {
+			return binary.LittleEndian.Uint32(buffer[offset+position : offset+position+4])
+		}
+		rows = append(rows, forwardRow{
+			dest:    word(0),
+			mask:    word(4),
+			ifIndex: word(16),
+			typ:     word(20),
+			metric1: word(36),
+		})
+	}
+	return rows
+}
+
 // PhysicalDialer never falls back to a system resolver or an unbound socket.
 // Binding and route validation cannot bypass hostile egress firewall rules.
 // Route changes after validation remain a kernel-level race.
@@ -50,12 +129,19 @@ const gaaFlags = uint32(windows.GAA_FLAG_INCLUDE_ALL_INTERFACES)
 //     TAP-style virtual adapters report IfType 6 with a MAC address, making
 //     them indistinguishable from real NICs. Loopback and tunnel-type
 //     interfaces are rejected explicitly.
+//   - Auto mode (empty Interface) mirrors the linux semantic: the live IPv4
+//     default route (GetIpForwardTable, lowest metric) picks the adapter on
+//     every revalidation and bind, and re-resolution is fail-closed.
 type PhysicalDialer struct {
-	name    string
-	index   uint32
-	index6  uint32
-	dnsDial func(context.Context, string, netip.AddrPort) (net.Conn, error)
-	dns     []netip.AddrPort
+	mu        sync.Mutex
+	name      string
+	index     uint32
+	index6    uint32
+	auto      bool
+	dnsDial   func(context.Context, string, netip.AddrPort) (net.Conn, error)
+	dns       []netip.AddrPort
+	routeList func() ([]forwardRow, error)
+	adapters  func() ([]adapterSnapshot, error)
 }
 
 var _ N.Dialer = (*PhysicalDialer)(nil)
@@ -158,16 +244,70 @@ func findAdapter(name string) (adapterSnapshot, error) {
 	return adapterSnapshot{}, fmt.Errorf("%w: adapter %q not found", ErrPhysicalUnavailable, name)
 }
 
+// defaultPhysicalRoute resolves the current IPv4 default route and returns
+// the lowest-metric physical adapter carrying it. GetIpForwardTable rows
+// arrive in table order, not route priority, so the explicit lowest-metric
+// sort mirrors the linux first-usable-default semantic. Tunnel-type adapters
+// are skipped, so a virtual adapter holding the best metric never binds.
+// Fail-closed: no usable default route is an error, never a fallback.
+func defaultPhysicalRoute(rows []forwardRow, snapshots []adapterSnapshot) (adapterSnapshot, error) {
+	candidates := make([]forwardRow, 0, 4)
+	for _, row := range rows {
+		if row.dest != 0 || row.mask != 0 || row.ifIndex == 0 {
+			continue
+		}
+		if row.typ != 0 && row.typ != mibIpRouteTypeDirect && row.typ != mibIpRouteTypeIndirect {
+			continue
+		}
+		candidates = append(candidates, row)
+	}
+	if len(candidates) == 0 {
+		return adapterSnapshot{}, fmt.Errorf("%w: no usable ipv4 default route", ErrPhysicalUnavailable)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].metric1 != candidates[j].metric1 {
+			return candidates[i].metric1 < candidates[j].metric1
+		}
+		return candidates[i].ifIndex < candidates[j].ifIndex
+	})
+	for _, row := range candidates {
+		for _, snapshot := range snapshots {
+			if snapshot.ifIndex == row.ifIndex && physicalSnapshot(snapshot) {
+				return snapshot, nil
+			}
+		}
+	}
+	return adapterSnapshot{}, fmt.Errorf("%w: no physical adapter carries the ipv4 default route", ErrPhysicalUnavailable)
+}
+
 func NewPhysical(ctx context.Context, options PhysicalOptions) (*PhysicalDialer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if options.Interface == "" {
-		// Auto-select (bind to the live default route on an empty Interface)
-		// is Linux-only for now: Windows has no netlink route lookup here and
-		// keeps failing closed until an IP_UNICAST_IF default-route probe
-		// exists.
-		return nil, fmt.Errorf("%w: explicit interface required; automatic selection is Linux-only", ErrPhysicalUnavailable)
+		// Subscription case: no explicit interface, bind to the live IPv4
+		// default route. Fail-closed when the machine has none.
+		rows, err := forwardTable()
+		if err != nil {
+			return nil, err
+		}
+		snapshots, err := enumerateAdapters()
+		if err != nil {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		snapshot, err := defaultPhysicalRoute(rows, snapshots)
+		if err != nil {
+			return nil, err
+		}
+		for _, server := range options.DNSServers {
+			if !server.IsValid() || server.Port() == 0 || !server.Addr().IsGlobalUnicast() || server.Addr().Zone() != "" {
+				return nil, fmt.Errorf("%w: invalid DNS endpoint", ErrPhysicalUnavailable)
+			}
+		}
+		return &PhysicalDialer{name: snapshot.name, index: snapshot.ifIndex, index6: snapshot.ifIndex6, auto: true, dns: append([]netip.AddrPort(nil), options.DNSServers...)}, nil
 	}
 	snapshot, err := findAdapter(options.Interface)
 	if ctx.Err() != nil {
@@ -184,18 +324,72 @@ func NewPhysical(ctx context.Context, options PhysicalOptions) (*PhysicalDialer,
 	return &PhysicalDialer{name: options.Interface, index: snapshot.ifIndex, index6: snapshot.ifIndex6, dns: append([]netip.AddrPort(nil), options.DNSServers...)}, nil
 }
 
-// currentAdapter re-enumerates adapters and enforces that the stored adapter
-// still exists, is still up, and kept both interface indexes, mirroring the
-// linux LinkByName re-check inside controlContext.
+// currentAdapter returns the adapter the next dial must bind to. The explicit
+// path re-enumerates adapters and enforces that the stored adapter still
+// exists, is still up, and kept both interface indexes, mirroring the linux
+// LinkByName re-check inside controlContext. Auto mode instead re-resolves
+// the live default route on every call, so a Wi-Fi to Ethernet switch is
+// followed on the next dial instead of erroring. The route table is consulted
+// before adapter enumeration, so a missing default route fails closed without
+// touching adapters.
 func (d *PhysicalDialer) currentAdapter(ctx context.Context) (adapterSnapshot, error) {
-	snapshot, err := findAdapter(d.name)
+	if err := ctx.Err(); err != nil {
+		return adapterSnapshot{}, err
+	}
+	if !d.auto {
+		list := d.adapters
+		if list == nil {
+			list = enumerateAdapters
+		}
+		snapshots, err := list()
+		if ctx.Err() != nil {
+			return adapterSnapshot{}, ctx.Err()
+		}
+		if err != nil {
+			return adapterSnapshot{}, err
+		}
+		for _, snapshot := range snapshots {
+			if snapshot.name != d.name {
+				continue
+			}
+			if !physicalSnapshot(snapshot) || snapshot.ifIndex != d.index || snapshot.ifIndex6 != d.index6 {
+				return adapterSnapshot{}, fmt.Errorf("%w: interface changed", ErrPhysicalUnavailable)
+			}
+			return snapshot, nil
+		}
+		return adapterSnapshot{}, fmt.Errorf("%w: interface changed", ErrPhysicalUnavailable)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	rows, err := d.forwardRows()
+	if err != nil {
+		return adapterSnapshot{}, err
+	}
+	list := d.adapters
+	if list == nil {
+		list = enumerateAdapters
+	}
+	snapshots, err := list()
 	if ctx.Err() != nil {
 		return adapterSnapshot{}, ctx.Err()
 	}
-	if err != nil || !physicalSnapshot(snapshot) || snapshot.ifIndex != d.index || snapshot.ifIndex6 != d.index6 {
-		return adapterSnapshot{}, fmt.Errorf("%w: interface changed", ErrPhysicalUnavailable)
+	if err != nil {
+		return adapterSnapshot{}, err
 	}
+	snapshot, err := defaultPhysicalRoute(rows, snapshots)
+	if err != nil {
+		return adapterSnapshot{}, err
+	}
+	d.name, d.index, d.index6 = snapshot.name, snapshot.ifIndex, snapshot.ifIndex6
 	return snapshot, nil
+}
+
+func (d *PhysicalDialer) forwardRows() ([]forwardRow, error) {
+	list := d.routeList
+	if list == nil {
+		list = forwardTable
+	}
+	return list()
 }
 
 func (d *PhysicalDialer) source(ctx context.Context, is4 bool) (net.IP, error) {
@@ -238,6 +432,9 @@ func (d *PhysicalDialer) controlContext(ctx context.Context, _ string, address s
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Auto mode re-resolves here too: a default-route switch between the
+	// source validation above and this bind is followed, not rejected.
+	// The bind below uses the indexes currentAdapter just stored.
 	if _, err := d.currentAdapter(ctx); err != nil {
 		return err
 	}
