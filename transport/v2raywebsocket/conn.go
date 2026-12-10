@@ -106,6 +106,15 @@ func (c *WebsocketConn) Write(p []byte) (n int, err error) {
 	return
 }
 
+// WritePing sends one ws-level Ping control frame. Used by the hydra
+// tunnel keepalive: the server's read loop counts any incoming message
+// (Ping included) as life, and its auto-pong feeds our own idle timeout
+// in return. Without it a 15s quiet period kills the tunnel and every
+// session multiplexed on it.
+func (c *WebsocketConn) WritePing() error {
+	return wrapWsError(wsutil.WriteMessage(c.Conn, c.state, ws.OpPing, nil))
+}
+
 func (c *WebsocketConn) RemoteAddr() net.Addr {
 	if c.remoteAddr != nil {
 		return c.remoteAddr

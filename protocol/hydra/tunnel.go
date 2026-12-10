@@ -88,6 +88,10 @@ type Tunnel struct {
 
 	mu       sync.Mutex
 	sessions map[[IDSize]byte]*session
+	// wsMu serializes ws frame writes between writerLoop (sealed hydra
+	// frames) and keepaliveLoop (control pings); the ws lib is not safe
+	// for concurrent writers on one conn.
+	wsMu sync.Mutex
 	udp      map[[IDSize]byte]*udpSession
 	// deathCause records why kill() fired (nil for a clean Close); read
 	// through DeathCause after Done, written only inside deadOnce.
@@ -159,7 +163,9 @@ func (t *Tunnel) writerLoop() {
 			// transport conn, which unblocks the write with an error — the
 			// same contract as Rust's timeout(15s, sink.send(...)).
 			stall := time.AfterFunc(writeStallTimeout, func() { t.kill(E.New("hydra: write stall")) })
+			t.wsMu.Lock()
 			_, err := t.ws.Write(frame)
+			t.wsMu.Unlock()
 			stall.Stop()
 			if err != nil {
 				t.kill(err)
@@ -167,6 +173,44 @@ func (t *Tunnel) writerLoop() {
 			}
 		case <-t.done:
 			return
+		}
+	}
+}
+
+// keepaliveLoop sends a ws-level Ping every 10s. The server's read loop
+// counts any incoming message as life (Rust tunnel.rs: PING_EVERY+5s around
+// every rx.next()), and its auto-pong feeds our own readerIdleTimeout in
+// return. Without this, any 15-second quiet period — Telegram idle, screen
+// off — kills the tunnel and every session multiplexed on it (observed as
+// mass "tunnel reset" teardowns on a quiet phone, 2026-12-10).
+func (t *Tunnel) keepaliveLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-ticker.C:
+			pinger, ok := t.ws.(interface{ WritePing() error })
+			if !ok {
+				return
+			}
+			t.wsMu.Lock()
+			err := pinger.WritePing()
+			t.wsMu.Unlock()
+			if t.logger != nil {
+				t.logger.Trace("hydra keepalive: ping sent, err=", err)
+			}
+			if err != nil {
+				t.kill(err)
+				return
+			}
+			// The server queues (never flushes) the auto-pong on an idle
+			// tunnel, so our own read deadline cannot rely on it. A failed
+			// ping write is the hard-death signal; a successful one extends
+			// the read watchdog instead (concurrent SetReadDeadline is safe
+			// and re-arms a blocked Read).
+			_ = t.raw.SetReadDeadline(time.Now().Add(readerIdleTimeout))
 		}
 	}
 }
@@ -553,6 +597,7 @@ func connectTunnelOffer(ctx context.Context, dial DialFunc, requestURL *url.URL,
 	tunnel.ctr.Store(1) // client data frames start at 1
 	go tunnel.writerLoop()
 	go tunnel.readerLoop()
+	go tunnel.keepaliveLoop()
 	if offer != nil {
 		// After CONFIRM and before any OPEN: send the offer and settle
 		// ACCEPT/REJECT/timeout (negotiate.go). Never fails the tunnel.
