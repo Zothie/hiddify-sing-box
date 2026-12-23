@@ -241,8 +241,16 @@ func newAdaptiveOutboundWithDependencies(ctx context.Context, router adapter.Rou
 			return resource, nil
 		},
 		Verify: func(ctx context.Context, v adaptive.Candidate, r adaptive.Resource) error {
+			// The proof doubles as the quality meter: its elapsed time feeds
+			// the coordinator's quality-driven re-election (a merely-slow
+			// active lane gets swapped make-before-break when an alternative
+			// proves decisively faster).
+			started := time.Now()
 			if err := verifyTunnelProof(ctx, r.(*Tunnel), proofTarget{URL: proofURL, Bytes: proofBytes, TLS: proofTLS}); err != nil {
 				return err
+			}
+			if coordinator != nil {
+				coordinator.RecordQuality(v.ID, time.Since(started))
 			}
 			if coverage == nil {
 				return nil

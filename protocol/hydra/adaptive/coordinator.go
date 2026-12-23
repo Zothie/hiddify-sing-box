@@ -50,6 +50,17 @@ type Config struct {
 	// values use FlapWindowDefault/FlapThresholdDefault; both clamp.
 	FlapWindow    time.Duration
 	FlapThreshold int
+	// Quality-driven re-election: after each successful Verify the
+	// coordinator records the proof elapsed time per candidate. While the
+	// active resource serves, one alternative is prewarmed every
+	// QualityRecheck; it replaces the active make-before-break when its
+	// recorded proof is at least QualitySwapFactor times faster (strict
+	// hysteresis, so a merely-slow active lane is abandoned without waiting
+	// for it to die). QualityCooldown gates consecutive quality swaps. Zero
+	// values use the defaults; every field clamps.
+	QualityRecheck    time.Duration
+	QualitySwapFactor float64
+	QualityCooldown   time.Duration
 	// Jitter must return promptly. Its output is clamped to [Backoff, MaxBackoff].
 	Jitter func(time.Duration) time.Duration
 	// Wait must return on cancellation. Nil uses a context-aware timer.
@@ -139,6 +150,14 @@ const (
 	FlapWindowMax        = 24 * time.Hour
 	FlapThresholdMin     = 2
 	FlapThresholdMax     = 100
+
+	QualityRecheckDefault = 5 * time.Minute
+	QualityRecheckMin     = 250 * time.Millisecond
+	QualityRecheckMax     = 30 * time.Minute
+	QualitySwapDefault    = 2.0
+	QualitySwapMin        = 1.5
+	QualitySwapMax        = 10.0
+	QualityCooldown       = 15 * time.Minute
 )
 
 // recordDeath notes one promoted-tunnel death for id and prunes the window.
@@ -176,6 +195,42 @@ func (c *Coordinator) flapCount(id string) int {
 // be skipped by the scheduler. Requires mu.
 func (c *Coordinator) isFlapping(id string) bool {
 	return c.flapCount(id) >= c.cfg.flapThreshold()
+}
+
+// recordQuality stores one measured proof duration for id and forwards it
+// to the host callback. Requires mu.
+func (c *Coordinator) recordQuality(id string, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c.stat(id).quality = d
+}
+
+// qualityOf returns the last measured proof duration (0 = unknown). Requires mu.
+func (c *Coordinator) qualityOf(id string) time.Duration {
+	if s, ok := c.stats[id]; ok {
+		return s.quality
+	}
+	return 0
+}
+
+// qualitySwapWins reports whether the alternative's measured proof is known
+// for both candidates and at least QualitySwapFactor faster than the active's.
+// Requires mu.
+func (c *Coordinator) qualitySwapWins(altID, activeID string) bool {
+	alt, active := c.qualityOf(altID), c.qualityOf(activeID)
+	if alt <= 0 || active <= 0 {
+		return false
+	}
+	return time.Duration(float64(alt)*c.cfg.QualitySwapFactor) <= active
+}
+
+// RecordQuality stores one measured proof duration for a candidate (host
+// entry point; safe for concurrent use).
+func (c *Coordinator) RecordQuality(id string, d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recordQuality(id, d)
 }
 
 // pickScored returns the next candidate: fewest attempts first (fairness
@@ -229,6 +284,9 @@ type candStat struct {
 	// deaths holds promoted-tunnel death timestamps, pruned to the flap
 	// window on write.
 	deaths []time.Time
+	// quality is the last measured proof duration (Verify elapsed). Zero
+	// until the first successful verify records it.
+	quality time.Duration
 }
 
 func indexOfCandidate(candidates []Candidate, id string) int {
@@ -270,6 +328,7 @@ type Coordinator struct {
 	preferred          bool
 	degraded           bool
 	lastPrewarm        time.Time
+	lastQualitySwap    time.Time
 	stats              map[string]*candStat
 	searchStarted      time.Time
 	persistenceEnabled bool
@@ -326,6 +385,27 @@ func New(parent context.Context, cfg Config) (*Coordinator, error) {
 	}
 	if cfg.FlapThreshold > FlapThresholdMax {
 		cfg.FlapThreshold = FlapThresholdMax
+	}
+	if cfg.QualityRecheck == 0 {
+		cfg.QualityRecheck = QualityRecheckDefault
+	}
+	if cfg.QualityRecheck < QualityRecheckMin {
+		cfg.QualityRecheck = QualityRecheckMin
+	}
+	if cfg.QualityRecheck > QualityRecheckMax {
+		cfg.QualityRecheck = QualityRecheckMax
+	}
+	if cfg.QualitySwapFactor == 0 {
+		cfg.QualitySwapFactor = QualitySwapDefault
+	}
+	if cfg.QualitySwapFactor < QualitySwapMin {
+		cfg.QualitySwapFactor = QualitySwapMin
+	}
+	if cfg.QualitySwapFactor > QualitySwapMax {
+		cfg.QualitySwapFactor = QualitySwapMax
+	}
+	if cfg.QualityCooldown == 0 {
+		cfg.QualityCooldown = QualityCooldown
 	}
 	ctx, cancel := context.WithCancel(parent)
 	g, gcancel := context.WithCancel(ctx)
@@ -692,7 +772,15 @@ func (c *Coordinator) attempt(ctx context.Context, v Candidate) (Resource, error
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			} else {
+				// The verify (proof) elapsed time is the per-candidate
+				// quality meter feeding quality-driven re-election.
+				verifyStarted := time.Now()
 				err = c.cfg.Verify(ctx, v, r)
+				if err == nil {
+					c.mu.Lock()
+					c.recordQuality(v.ID, time.Since(verifyStarted))
+					c.mu.Unlock()
+				}
 			}
 		}
 		if err == nil {
@@ -832,24 +920,34 @@ func (c *Coordinator) run() {
 			c.mu.Unlock()
 			delay = c.cfg.Backoff
 			epoch = 0
+		qualityTicker := time.NewTicker(c.cfg.QualityRecheck)
 		serveLoop:
 			for {
+				qualityDue := false
 				select {
 				case <-r.Done():
 					break serveLoop
 				case <-g.Done():
 					break serveLoop
 				case <-c.wake:
+				case <-qualityTicker.C:
+					qualityDue = true
 				}
 				c.mu.Lock()
 				degraded := c.degraded
 				c.degraded = false
 				blackout := c.state.Blackout
+				closed := c.state.Closed || c.ctx.Err() != nil
+				cooldownOK := time.Since(c.lastQualitySwap) >= c.cfg.QualityCooldown
 				c.mu.Unlock()
 				// Make-before-break: build and verify one alternative while the
 				// healthy resource keeps serving. Rate-limited by Backoff.
-				// Blackout stops candidate attempts, prewarms included.
-				if degraded && !blackout && c.ctx.Err() == nil && time.Since(c.lastPrewarm) >= c.cfg.Backoff {
+				// Blackout stops candidate attempts, prewarms included. The
+				// quality tick prewarms WITHOUT degraded: a merely-slow active
+				// lane (tunnel up, sessions stalling) must still be raced so
+				// the coordinator re-elects on its own instead of waiting for
+				// the tunnel to die.
+				if ((degraded && !blackout) || (qualityDue && !blackout && !closed && cooldownOK)) && c.ctx.Err() == nil && time.Since(c.lastPrewarm) >= c.cfg.Backoff {
 					c.lastPrewarm = time.Now()
 					if alt, altID, ok := c.prewarm(g, r); ok {
 						c.mu.Lock()
@@ -873,15 +971,32 @@ func (c *Coordinator) run() {
 							_ = alt.Close()
 							continue
 						}
-						c.promote(alt, altID)
-						c.mu.Unlock()
-						_ = r.Close()
-						delay = c.cfg.Backoff
-						epoch = 0
-						r = alt
+						// Promotion gate: a degraded handover always promotes;
+						// a quality tick promotes only when the alternative's
+						// measured proof is decisively faster than the
+						// active's (hysteresis factor), so marginal deltas
+						// never cause churn.
+						if !qualityDue || c.qualitySwapWins(altID, c.state.ActiveID) {
+							c.promote(alt, altID)
+							c.mu.Unlock()
+							_ = r.Close()
+							delay = c.cfg.Backoff
+							epoch = 0
+							r = alt
+							if qualityDue {
+								c.lastQualitySwap = time.Now()
+							}
+						} else {
+							if gen == c.state.Generation {
+								c.endSearch()
+							}
+							c.mu.Unlock()
+							_ = alt.Close()
+						}
 					}
 				}
 			}
+		qualityTicker.Stop()
 			c.mu.Lock()
 			// A live tunnel dying is one flap against the candidate that
 			// served it. Generation teardowns (ResetNetwork/Close) are not
