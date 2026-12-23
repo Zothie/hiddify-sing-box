@@ -24,21 +24,16 @@ func TestQualitySwapPromotesFasterCandidate(t *testing.T) {
 		QualitySwapFactor: 2.0,
 		QualityCooldown:   10 * time.Second,
 	}
-	verify := func(d time.Duration) func(context.Context, Candidate, Resource) error {
-		return func(_ context.Context, cand Candidate, _ Resource) error {
-			time.Sleep(d)
-			verifies[cand.ID].Add(1)
-			return nil
-		}
-	}
-	cfg.Verify = func(ctx context.Context, cand Candidate, r Resource) error {
-		// mirror the outbound: 300ms proof on the slow lane, 50ms on the fast
-		if cand.ID == "a" {
-			return verify(60 * time.Millisecond)(ctx, cand, r)
-		}
-		return verify(10 * time.Millisecond)(ctx, cand, r)
-	}
+	cfg.Verify = func(context.Context, Candidate, Resource) error { return nil }
+	// mirror the outbound: 300ms connect (RTT-dominated) on the slow lane,
+	// 50ms on the fast one
 	cfg.Connect = func(ctx context.Context, cand Candidate) (Resource, error) {
+		if cand.ID == "a" {
+			time.Sleep(60 * time.Millisecond)
+		} else {
+			time.Sleep(10 * time.Millisecond)
+		}
+		verifies[cand.ID].Add(1)
 		return resource(), nil
 	}
 	c, e := New(context.Background(), cfg)

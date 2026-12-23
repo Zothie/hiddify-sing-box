@@ -18,10 +18,10 @@ func TestFlapPenaltySkipsUnstableCandidate(t *testing.T) {
 		Candidates:     []Candidate{{ID: "a"}, {ID: "b"}},
 		LastGood:       "a",
 		AttemptTimeout: time.Second,
-		Backoff:         time.Millisecond,
-		MaxBackoff:      4 * time.Millisecond,
-		FlapWindow:      10 * time.Second,
-		FlapThreshold:   2,
+		Backoff:        time.Millisecond,
+		MaxBackoff:     4 * time.Millisecond,
+		FlapWindow:     10 * time.Second,
+		FlapThreshold:  2,
 	}
 	cfg.Connect = func(ctx context.Context, cand Candidate) (Resource, error) {
 		if cand.ID == "a" {

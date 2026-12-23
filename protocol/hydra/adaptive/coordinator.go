@@ -761,7 +761,19 @@ func (c *Coordinator) attempt(ctx context.Context, v Candidate) (Resource, error
 	stop := context.AfterFunc(ctx, cleanup)
 	defer stop()
 	go func() {
+		// The connect (TLS+wss+HELLO+CONFIRM) elapsed time is the
+		// per-candidate quality meter feeding quality-driven re-election.
+		// Connect time is RTT-dominated (~3 round trips), which
+		// discriminates lanes cleanly; the verify (proof) elapsed is
+		// bandwidth-dominated and saturates on the access uplink, making a
+		// slow lane look identical to a fast one.
+		connectStarted := time.Now()
 		r, err := c.cfg.Connect(ctx, v)
+		if err == nil {
+			c.mu.Lock()
+			c.recordQuality(v.ID, time.Since(connectStarted))
+			c.mu.Unlock()
+		}
 		ownership.Lock()
 		known = r
 		ownership.Unlock()
@@ -772,15 +784,7 @@ func (c *Coordinator) attempt(ctx context.Context, v Candidate) (Resource, error
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			} else {
-				// The verify (proof) elapsed time is the per-candidate
-				// quality meter feeding quality-driven re-election.
-				verifyStarted := time.Now()
 				err = c.cfg.Verify(ctx, v, r)
-				if err == nil {
-					c.mu.Lock()
-					c.recordQuality(v.ID, time.Since(verifyStarted))
-					c.mu.Unlock()
-				}
 			}
 		}
 		if err == nil {
@@ -920,7 +924,7 @@ func (c *Coordinator) run() {
 			c.mu.Unlock()
 			delay = c.cfg.Backoff
 			epoch = 0
-		qualityTicker := time.NewTicker(c.cfg.QualityRecheck)
+			qualityTicker := time.NewTicker(c.cfg.QualityRecheck)
 		serveLoop:
 			for {
 				qualityDue := false
@@ -996,7 +1000,7 @@ func (c *Coordinator) run() {
 					}
 				}
 			}
-		qualityTicker.Stop()
+			qualityTicker.Stop()
 			c.mu.Lock()
 			// A live tunnel dying is one flap against the candidate that
 			// served it. Generation teardowns (ResetNetwork/Close) are not
