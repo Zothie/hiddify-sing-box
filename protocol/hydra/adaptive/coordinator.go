@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"sync"
@@ -42,6 +43,13 @@ type Config struct {
 	// sweep. Nil leaves blackout in place until SetBlackout(false) arrives
 	// from outside.
 	Recheck func(context.Context) bool
+	// Flap detection: a candidate whose promoted tunnel died FlapThreshold
+	// times within the trailing FlapWindow is skipped by the scheduler
+	// (LastGood preference included) and by prewarm, so the coordinator
+	// searches for another one instead of re-settling on a flapper. Zero
+	// values use FlapWindowDefault/FlapThresholdDefault; both clamp.
+	FlapWindow    time.Duration
+	FlapThreshold int
 	// Jitter must return promptly. Its output is clamped to [Backoff, MaxBackoff].
 	Jitter func(time.Duration) time.Duration
 	// Wait must return on cancellation. Nil uses a context-aware timer.
@@ -119,20 +127,84 @@ func jittered(d time.Duration) time.Duration {
 // demoted, never permanently exiled from the fair rotation.
 const maxTrackedFailures = 8
 
+// Flap detection defaults: a candidate whose tunnel died flapThreshold times
+// within the trailing flapWindow is "flapping" and is skipped by the
+// scheduler (including the LastGood preference) until it goes a full window
+// without accumulating new deaths. When every candidate is flapping the
+// penalty is ignored — the last resort is never bricked.
+const (
+	FlapWindowDefault    = time.Hour
+	FlapThresholdDefault = 4
+	FlapWindowMin        = time.Minute
+	FlapWindowMax        = 24 * time.Hour
+	FlapThresholdMin     = 2
+	FlapThresholdMax     = 100
+)
+
+// recordDeath notes one promoted-tunnel death for id and prunes the window.
+// Requires mu.
+func (c *Coordinator) recordDeath(id string) {
+	s := c.stat(id)
+	cutoff := time.Now().Add(-c.cfg.flapWindow())
+	kept := s.deaths[:0]
+	for _, ts := range s.deaths {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, time.Now())
+	s.deaths = kept
+}
+
+// flapCount reports deaths for id inside the trailing window. Requires mu.
+func (c *Coordinator) flapCount(id string) int {
+	s, ok := c.stats[id]
+	if !ok {
+		return 0
+	}
+	cutoff := time.Now().Add(-c.cfg.flapWindow())
+	n := 0
+	for _, ts := range s.deaths {
+		if ts.After(cutoff) {
+			n++
+		}
+	}
+	return n
+}
+
+// isFlapping reports whether id accumulated enough deaths in the window to
+// be skipped by the scheduler. Requires mu.
+func (c *Coordinator) isFlapping(id string) bool {
+	return c.flapCount(id) >= c.cfg.flapThreshold()
+}
+
 // pickScored returns the next candidate: fewest attempts first (fairness
 // floor — every candidate is retried before any is retried twice), then
 // fewest tracked failures (score priority), then config order. Deterministic
-// by construction; no randomness, no starvation.
+// by construction; no randomness, no starvation. Candidates flagged as
+// flapping (tunnel deaths inside the flap window) are skipped; the penalty
+// is ignored when every candidate is flapping so the last resort survives.
 func (c *Coordinator) pickScored() Candidate {
-	best := c.cfg.Candidates[0]
-	bestAttempts, bestFailures := c.scoreOf(best.ID)
-	for _, candidate := range c.cfg.Candidates[1:] {
+	best := Candidate{}
+	bestAttempts, bestFailures := math.MaxInt, math.MaxInt
+	fallback := Candidate{}
+	fallbackAttempts, fallbackFailures := math.MaxInt, math.MaxInt
+	for _, candidate := range c.cfg.Candidates {
 		attempts, failures := c.scoreOf(candidate.ID)
+		if c.isFlapping(candidate.ID) {
+			if attempts < fallbackAttempts || attempts == fallbackAttempts && failures < fallbackFailures {
+				fallback, fallbackAttempts, fallbackFailures = candidate, attempts, failures
+			}
+			continue
+		}
 		if attempts < bestAttempts || attempts == bestAttempts && failures < bestFailures {
 			best, bestAttempts, bestFailures = candidate, attempts, failures
 		}
 	}
-	return best
+	if best.ID != "" {
+		return best
+	}
+	return fallback
 }
 
 func (c *Coordinator) scoreOf(id string) (attempts, failures int) {
@@ -154,6 +226,9 @@ func (c *Coordinator) stat(id string) *candStat {
 type candStat struct {
 	attempts int
 	failures int
+	// deaths holds promoted-tunnel death timestamps, pruned to the flap
+	// window on write.
+	deaths []time.Time
 }
 
 func indexOfCandidate(candidates []Candidate, id string) int {
@@ -234,6 +309,24 @@ func New(parent context.Context, cfg Config) (*Coordinator, error) {
 			}
 		}
 	}
+	if cfg.FlapWindow == 0 {
+		cfg.FlapWindow = FlapWindowDefault
+	}
+	if cfg.FlapWindow < FlapWindowMin {
+		cfg.FlapWindow = FlapWindowMin
+	}
+	if cfg.FlapWindow > FlapWindowMax {
+		cfg.FlapWindow = FlapWindowMax
+	}
+	if cfg.FlapThreshold == 0 {
+		cfg.FlapThreshold = FlapThresholdDefault
+	}
+	if cfg.FlapThreshold < FlapThresholdMin {
+		cfg.FlapThreshold = FlapThresholdMin
+	}
+	if cfg.FlapThreshold > FlapThresholdMax {
+		cfg.FlapThreshold = FlapThresholdMax
+	}
 	ctx, cancel := context.WithCancel(parent)
 	g, gcancel := context.WithCancel(ctx)
 	c := &Coordinator{persistenceEnabled: true, cfg: cfg, ctx: ctx, cancel: cancel, generation: g, cancelGeneration: gcancel, changed: make(chan struct{}), wake: make(chan struct{}, 1), preferred: true, stats: make(map[string]*candStat), state: Snapshot{Generation: 1, LastGood: cfg.LastGood}}
@@ -242,6 +335,20 @@ func New(parent context.Context, cfg Config) (*Coordinator, error) {
 	go c.run()
 	return c, nil
 }
+func (cfg Config) flapWindow() time.Duration {
+	if cfg.FlapWindow == 0 {
+		return FlapWindowDefault
+	}
+	return cfg.FlapWindow
+}
+
+func (cfg Config) flapThreshold() int {
+	if cfg.FlapThreshold == 0 {
+		return FlapThresholdDefault
+	}
+	return cfg.FlapThreshold
+}
+
 func (c *Coordinator) signal() { close(c.changed); c.changed = make(chan struct{}) }
 func (c *Coordinator) Acquire(ctx context.Context) (Resource, error) {
 	for {
@@ -503,6 +610,12 @@ func (c *Coordinator) prewarm(generation context.Context, current Resource) (Res
 	for range c.cfg.Candidates {
 		v := c.cfg.Candidates[c.next]
 		c.next = (c.next + 1) % len(c.cfg.Candidates)
+		// Prewarming exists to hand over to a MORE stable alternative;
+		// dialing into a known flapper only loads it. If every candidate
+		// is flapping, keep the fair rotation as the last resort.
+		if c.isFlapping(v.ID) {
+			continue
+		}
 		if c.active == nil || v.ID != c.state.ActiveID {
 			candidate = v
 			break
@@ -669,7 +782,10 @@ func (c *Coordinator) run() {
 			continue
 		}
 		v := c.cfg.Candidates[c.next]
-		if c.preferred && c.state.LastGood != "" {
+		// The LastGood preference is a stability bet: a candidate that
+		// flapped recently lost that bet, so fall through to scored
+		// selection (which skips flappers) instead of re-settling on it.
+		if c.preferred && c.state.LastGood != "" && !c.isFlapping(c.state.LastGood) {
 			for index, candidate := range c.cfg.Candidates {
 				if candidate.ID == c.state.LastGood {
 					v = candidate
@@ -746,6 +862,12 @@ func (c *Coordinator) run() {
 						if c.state.Closed || c.ctx.Err() != nil || g.Err() != nil || gen != c.state.Generation || c.active != r || dead {
 							if gen == c.state.Generation {
 								c.endSearch()
+								// A prewarmed alternative that connected and
+								// died before promotion is a flap on this
+								// candidate, not a connect-stage failure.
+								if dead && altID != "" {
+									c.recordDeath(altID)
+								}
 							}
 							c.mu.Unlock()
 							_ = alt.Close()
@@ -761,7 +883,13 @@ func (c *Coordinator) run() {
 				}
 			}
 			c.mu.Lock()
-			if c.state.Generation == gen && c.active != nil {
+			// A live tunnel dying is one flap against the candidate that
+			// served it. Generation teardowns (ResetNetwork/Close) are not
+			// flaps and land in the else branch.
+			if c.state.Generation == gen && !c.state.Closed && c.active != nil {
+				if id := c.state.ActiveID; id != "" {
+					c.recordDeath(id)
+				}
 				c.active = nil
 				c.state.ActiveID = ""
 				c.beginSearch()
